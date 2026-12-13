@@ -18,6 +18,7 @@ from unittest.mock import patch
 from tools.group_runner import is_maintenance_window, main
 
 class TestGroupRunner:
+    """Testing suite for group_runner.py"""
     
     @pytest.mark.parametrize("test_time, expected", [
         # Friday edge cases
@@ -70,6 +71,9 @@ class TestGroupRunner:
             # run group_runner.main() which should skip execution due to the maintenance window
             main()
             
+            # check datetime.now was called with timezone.utc
+            mock_datetime.now.assert_called_once_with(timezone.utc)
+            
             # check the intermediate file was loaded
             mock_load.assert_called_once_with("dummy_file.json")
             
@@ -97,6 +101,9 @@ class TestGroupRunner:
             
             # run group_runner.main() which should execute normally outside the maintenance window
             main()
+            
+            # check datetime.now was called with timezone.utc
+            mock_datetime.now.assert_called_once_with(timezone.utc)
             
             # check subprocess.run was called during the non-maintenance window
             mock_run.assert_called_once()
