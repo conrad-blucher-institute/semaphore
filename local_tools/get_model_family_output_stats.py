@@ -52,6 +52,35 @@ DSPEC_FOLDER = Path('data/dspec')
 # The statistics stored in the output_statistics table, in the order the table lists them
 STORED_STATS = [f'p{p}' for p in Statistics.PERCENTILES] + ['min', 'max', 'mean', 'std_dev']
 
+# The columns of the results DataFrame, grouped by the type of data they contain
+EVENT_METADATA_COLUMNS = [
+    'eventId',
+    'fromDateTime',
+    'toDateTime'
+]
+
+STATS_METADATA_COLUMNS = [
+    'modelName',
+    'timeGenerated',
+    'verifiedTime',
+    'leadTime'
+]
+
+STORED_PREDICTIONS_STATISTICS_COLUMNS = STORED_STATS
+
+OBSERVATION_COLUMNS = [
+    'waterTemp'
+]
+
+COMPUTED_PREDICTIONS_STATISTICS_COLUMNS = [
+    'water_lower_1pct_mean_c',
+    'water_upper_1pct_mean_c'
+]
+
+# All the columns of the results DataFrame, in order
+RESULTS_COLUMNS = (EVENT_METADATA_COLUMNS + STATS_METADATA_COLUMNS + STORED_PREDICTIONS_STATISTICS_COLUMNS
+                   + OBSERVATION_COLUMNS + COMPUTED_PREDICTIONS_STATISTICS_COLUMNS)
+
 
 def parse_date(value: str, is_end: bool) -> datetime:
     ''' Parses YYYYMMDD or YYYYMMDDHH into a naive UTC datetime. A date without an hour
@@ -116,15 +145,17 @@ def find_family_models(family: str) -> dict[str, timedelta]:
     return dict(sorted(models.items(), key=lambda item: item[1]))
 
 
-def create_results_dataframe(event_id: str, models_leadtime_dict: dict[str, timedelta], start: datetime, end: datetime) -> pd.DataFrame:
-    ''' Creates a DataFrame with one row per model and per hour from start to end, both included.
-        Each row has eventId (event_id), fromDateTime (start, in UTC), toDateTime (end, in UTC), modelName,
-        timeGenerated (the hour, in UTC), leadTime (the model's lead time) and verifiedTime (timeGenerated + leadTime)
+def create_results_dataframe(event_id: str, models_leadtime_dict: dict[str, timedelta], start: pd.Timestamp, end: pd.Timestamp) -> pd.DataFrame:
+    ''' 
+        Creates a DataFrame with the expected columns as defined in RESULTS_COLUMNS and one row per model and per 
+        hour from start to end, both ends included. Each row has eventId (event_id), fromDateTime (start), toDateTime (end), modelName,
+        timeGenerated (the hour), leadTime (the model's lead time) and verifiedTime (timeGenerated + leadTime)
         filled in. All the other columns are empty (NaN).
+
         :param event_id: str - the value for the eventId column. Must not be empty.
         :param models_leadtime_dict: dict[str, timedelta] - model name -> lead time. Must not be empty.
-        :param start: datetime - the first hour, in UTC. Must be on the hour.
-        :param end: datetime - the last hour, in UTC. Must be on the hour and not before start.
+        :param start: pd.Timestamp - the first hour. Must have the UTC time zone and be on the hour.
+        :param end: pd.Timestamp - the last hour. Must have the UTC time zone, be on the hour and not be before start.
         :returns DataFrame - the rows sorted by model in the order of models_leadtime_dict, then by timeGenerated
     '''
     if not event_id:
@@ -132,56 +163,73 @@ def create_results_dataframe(event_id: str, models_leadtime_dict: dict[str, time
     if not models_leadtime_dict:
         raise ValueError('models_leadtime_dict is empty: there are no models to create rows for')
     for name, value in (('start', start), ('end', end)):
+        if value.tzinfo is None or value.utcoffset() != timedelta(0):
+            raise ValueError(f'{name} {value} is not in UTC with a time zone')
         if value.minute or value.second or value.microsecond:
             raise ValueError(f'{name} {value} is not on the hour')
     if start > end:
         raise ValueError(f'start {start} is after end {end}')
 
-    # For readibility, we group the columns by type of data they will contain
-    event_metadata_columns = [
-        'eventId',
-        'fromDateTime',
-        'toDateTime'
-    ]
-
-    stats_metadata_columns = [
-        'modelName', 
-        'timeGenerated', 
-        'verifiedTime',
-        'leadTime'
-    ]
-
-    stored_predictions_statistics_columns = STORED_STATS
-
-    observation_columns = [
-        'waterTemp'
-    ]
-
-    computed_predictions_statistics_columns = [
-        'water_lower_1pct_mean_c',
-        'water_upper_1pct_mean_c'
-    ]
-
-    # add all columns to our final DataFrame columns list
-    columns = event_metadata_columns + stats_metadata_columns + stored_predictions_statistics_columns + observation_columns + computed_predictions_statistics_columns
-
     #create a row for each model and each hour in the time range
-    from_date_time = pd.to_datetime(start, utc=True)
-    to_date_time = pd.to_datetime(end, utc=True)
-    times_generated = pd.date_range(start, end, freq='h', tz='UTC')
+    times_generated = pd.date_range(start, end, freq='h')
     rows = []
     for model_name, lead_time in models_leadtime_dict.items():
         for time_generated in times_generated:
             rows.append({'eventId': event_id,
-                         'fromDateTime': from_date_time,
-                         'toDateTime': to_date_time,
+                         'fromDateTime': start,
+                         'toDateTime': end,
                          'modelName': model_name,
                          'timeGenerated': time_generated,
                          'verifiedTime': time_generated + lead_time,
                          'leadTime': lead_time})
 
     # create the initial DataFrame with the specified columns and rows; the values not set in columns for the given rows are left empty (NaN)
-    return pd.DataFrame(rows, columns=columns)
+    return pd.DataFrame(rows, columns=RESULTS_COLUMNS)
+
+
+def update_results_with_stored_stats(results: pd.DataFrame, stored_stats: list[dict]) -> pd.DataFrame:
+    ''' 
+        Returns a copy of the results DF with the stored statistics added. The passed in DF itself is not changed.
+
+        Each entry of stored_stats is copied into the STORED_PREDICTIONS_STATISTICS_COLUMNS of the row with the same
+        modelName and timeGenerated. An entry is skipped, with a warning, when there is no such row or when that row
+        already has stored statistics (from an earlier entry). No rows are added or removed.
+
+        :param results: DataFrame - must have the columns modelName, timeGenerated and STORED_PREDICTIONS_STATISTICS_COLUMNS.
+            timeGenerated must be a datetime column in UTC with a time zone.
+        :param stored_stats: list[dict] - entries as the function Statistics.retrieve_statistics returns them. Each must
+            have the keys modelName, timeGenerated (in UTC, with or without a time zone) and STORED_STATS.
+        :returns DataFrame - the copy of results with the stored statistics added
+    '''
+    required_columns = ['modelName', 'timeGenerated'] + STORED_PREDICTIONS_STATISTICS_COLUMNS
+    missing_columns = [column for column in required_columns if column not in results.columns]
+    if missing_columns:
+        raise ValueError(f'results is missing the columns {missing_columns}')
+    time_generated_type = results['timeGenerated'].dtype
+    if not isinstance(time_generated_type, pd.DatetimeTZDtype) or str(time_generated_type.tz) != 'UTC':
+        raise ValueError(f'the timeGenerated column of results must be a datetime column in UTC with a time zone, not {time_generated_type}')
+    required_keys = ['modelName', 'timeGenerated'] + STORED_STATS
+    for stat in stored_stats:
+        missing_keys = [key for key in required_keys if key not in stat]
+        if missing_keys:
+            raise ValueError(f'a stored statistics entry is missing the keys {missing_keys}: {stat}')
+
+    results = results.copy()
+    for stat in stored_stats:
+        # the DB stores time generated in UTC without a time zone; the results rows are in UTC with a time zone
+        time_generated = pd.to_datetime(stat['timeGenerated'], utc=True)
+        row_match = (results['modelName'] == stat['modelName']) & (results['timeGenerated'] == time_generated)
+
+        if not row_match.any():
+            print(f'..... WARNING: skipped the stored statistics for {stat["modelName"]} generated at {time_generated}: there is no row for it')
+            continue
+        if results.loc[row_match, STORED_STATS].notna().any(axis=None):
+            print(f'..... WARNING: skipped the stored statistics for {stat["modelName"]} generated at {time_generated}: its row already has stored statistics')
+            continue
+
+        results.loc[row_match, STORED_STATS] = [stat[name] for name in STORED_STATS]
+
+    return results
 
 
 def get_family_output_stats(family: str, start: datetime, end: datetime) -> pd.DataFrame:
@@ -193,7 +241,7 @@ def get_family_output_stats(family: str, start: datetime, end: datetime) -> pd.D
 
        returns:
            a DataFrame with one row per model in the family and per hour in the time range, holding the statistics
-           found for it, plus one extra row for each stored statistic that could not be put in one of those rows
+           found for it
     '''
 
     # get the list of the full names for all  models for that family with their lead times
@@ -209,8 +257,12 @@ def get_family_output_stats(family: str, start: datetime, end: datetime) -> pd.D
     #assign an id to the event represented by the time range
     event_id = f'{family}_{start.strftime("%Y%m%d%H%M")}_{end.strftime("%Y%m%d%H%M")}'
 
+    # start and end are naive UTC datetimes; the results DF holds its times in UTC with a time zone
+    start_utc = pd.to_datetime(start, utc=True)
+    end_utc = pd.to_datetime(end, utc=True)
+
     #create our result DF, with one row per model and hourly time generated - we will keep adding data to it
-    results = create_results_dataframe(event_id, models_leadtime_dict, start, end)
+    results = create_results_dataframe(event_id, models_leadtime_dict, start_utc, end_utc)
 
     # get the stored stats for all models in the family for the specified time range
     print('... retrieving stored statistics ......')
@@ -221,28 +273,9 @@ def get_family_output_stats(family: str, start: datetime, end: datetime) -> pd.D
     else:
         print(f'..... retrieved {len(stored_stats)} stored statistics entries')
 
-    # copy each stored stat into the row with the same model name and time generated. A stat that has no
-    # such row, or whose row was already filled by another stat, is added as an extra row instead
+    # copy each stored stat into the row with the same model name and time generated; the others are skipped with a warning
     print('... parsing stored statistics ......')
-    for stat in stored_stats:
-        # the DB stores time generated in UTC without a time zone; the results rows are in UTC with a time zone
-        time_generated = pd.to_datetime(stat['timeGenerated'], utc=True)
-        row_match = (results['modelName'] == stat['modelName']) & (results['timeGenerated'] == time_generated)
-
-        # add values in the results DF if there is a matching row and it has no stored statistics yet
-        if row_match.any() and results.loc[row_match, STORED_STATS].isna().all(axis=None):
-            results.loc[row_match, STORED_STATS] = [stat[name] for name in STORED_STATS]
-            continue
-
-        # else warn that we found a duplicate or unmatched stored statistic and add the row 
-        reason = 'its row already has stored statistics' if row_match.any() else 'there is no row for it'
-        print(f'..... WARNING: stored statistics for {stat["modelName"]} generated at {time_generated} added as an extra row: {reason}')
-        extra_row = {'modelName': stat['modelName'],
-                     'timeGenerated': time_generated,
-                     'leadTime': stat['leadTime'],
-                     'verifiedTime': time_generated + stat['leadTime']}
-        extra_row.update({name: stat[name] for name in STORED_STATS})
-        results.loc[len(results)] = pd.Series(extra_row)
+    results = update_results_with_stored_stats(results, stored_stats)
 
     # For each model in the family, get the output of the model and compute additional statistics
 
