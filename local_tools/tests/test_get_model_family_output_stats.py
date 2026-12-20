@@ -30,6 +30,45 @@ END_UTC = pd.Timestamp(END, tz='UTC')
 FILLED_COLUMNS = script.EVENT_METADATA_COLUMNS + script.STATS_METADATA_COLUMNS
 
 
+#----------------------------------
+# find_family_models, with DSPEC_FOLDER pointing to a temporary folder
+#----------------------------------
+@pytest.fixture
+def dspec_folder(tmp_path, monkeypatch):
+    ''' Points the script's DSPEC_FOLDER to an empty temporary folder. '''
+    monkeypatch.setattr(script, 'DSPEC_FOLDER', tmp_path)
+    return tmp_path
+
+
+def test_find_family_models_reads_names_and_lead_times_from_file_names(dspec_folder):
+    (dspec_folder / 'CRPS').mkdir()
+    (dspec_folder / 'CRPS' / 'nested').mkdir()
+    # the content is not valid JSON: the files must not be opened
+    for path in ['CRPS/CRPS_12hr.json', 'CRPS/CRPS_6hr.json', 'CRPS/nested/CRPS_120hr.json']:
+        (dspec_folder / path).write_text('not json')
+
+    models = script.find_family_models('CRPS')
+
+    # sorted by lead time, not alphabetically
+    assert models == {'CRPS_6hr': timedelta(hours=6), 'CRPS_12hr': timedelta(hours=12), 'CRPS_120hr': timedelta(hours=120)}
+    assert list(models) == ['CRPS_6hr', 'CRPS_12hr', 'CRPS_120hr']
+
+
+def test_find_family_models_ignores_other_file_names(dspec_folder):
+    for name in ['CRPS_6hr_old.json', 'CRPSX_6hr.json', 'OTHER_6hr.json', 'CRPS_6hr.txt', 'CRPS_hr.json', 'CRPS_6.json']:
+        (dspec_folder / name).write_text('{}')
+
+    assert script.find_family_models('CRPS') == {}
+
+
+def test_find_family_models_with_empty_family_raises(dspec_folder):
+    with pytest.raises(ValueError):
+        script.find_family_models('')
+
+
+#----------------------------------
+# create_results_dataframe
+#----------------------------------
 def test_columns_are_results_columns_in_order():
     results = script.create_results_dataframe(EVENT_ID, MODELS, START_UTC, END_UTC)
 
@@ -57,7 +96,7 @@ def test_filled_columns():
     assert str(results['timeGenerated'].dt.tz) == 'UTC'
     for name, lead_time in MODELS.items():
         model_rows = results[results['modelName'] == name]
-        assert (model_rows['leadTime'] == lead_time).all()
+        assert (model_rows['leadTime'] == lead_time.total_seconds() / 3600).all()
         assert (model_rows['verifiedTime'] == model_rows['timeGenerated'] + lead_time).all()
 
 
@@ -178,6 +217,17 @@ def test_second_stored_stat_for_the_same_row_is_skipped_with_warning(mock_statis
     # the first stat stays in the row
     assert (row[script.STORED_STATS] == 4.0).all(axis=None)
     assert 'its row already has stored statistics' in capsys.readouterr().out
+
+
+def test_statistics_are_rounded_to_2_decimals(mock_statistics):
+    mock_statistics.return_value.retrieve_statistics.return_value = [make_stored_stat('CRPS_3hr', datetime(2026, 11, 20, 1), 1.23456)]
+
+    results = script.get_family_output_stats(FAMILY, START, END)
+
+    statistics_columns = script.STORED_PREDICTIONS_STATISTICS_COLUMNS + script.COMPUTED_PREDICTIONS_STATISTICS_COLUMNS
+    assert (results[statistics_columns].dtypes == float).all()
+    row = results[(results['modelName'] == 'CRPS_3hr') & (results['timeGenerated'] == pd.Timestamp('2026-11-20 01:00', tz='UTC'))]
+    assert (row[script.STORED_STATS] == 1.23).all(axis=None)
 
 
 def test_no_family_models_exits(monkeypatch):

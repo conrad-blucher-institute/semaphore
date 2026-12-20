@@ -8,7 +8,7 @@
 ''' This script provides functionality for retrieving output statistics for families of models.
 
     A model family is every model named <family>_<lead time>hr (e.g. CRPS_6hr, CRPS_12hr, ... for
-    the CRPS family). The family's models are found by searching the dspecs in data/dspec/ recursively.
+    the CRPS family). The family's models are found from the names of the dspec files in data/dspec/ and its subfolders.
 
     The date range is inclusive and applies to the time generated of the outputs (UTC). A date without
     an hour (YYYYMMDD) means midnight for --start-date and 23:00 for --end-date, so a single day
@@ -37,7 +37,6 @@
 #
 #
 import argparse
-import json
 import re
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -123,24 +122,21 @@ def parse_arguments() -> argparse.Namespace:
 
 
 def find_family_models(family: str) -> dict[str, timedelta]:
-    ''' Searches the dspecs for the models named <family>_<N>hr.
-        :returns dict[str, timedelta] - model name -> lead time from the dspec's outputInfo, sorted by lead time
+    ''' Finds the dspec files named <family>_<N>hr.json in DSPEC_FOLDER and its subfolders. The files are not opened:
+        by convention, the file name without .json is the model name and N is the model's lead time in hours.
+        
+        :param family: str - the family name, without the lead time. Must not be empty.
+        :returns dict[str, timedelta] - model name -> lead time, sorted by lead time. Empty if no file name matches.
     '''
-    name_pattern = re.compile(rf'{re.escape(family)}_\d+hr')
+    if not family:
+        raise ValueError('family is empty')
+
+    name_pattern = re.compile(rf'{re.escape(family)}_(\d+)hr')
     models = {}
     for dspec_path in DSPEC_FOLDER.rglob('*.json'):
-        try:
-            dspec = json.loads(dspec_path.read_text())
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            continue
-        model_name = dspec.get('modelName') if isinstance(dspec, dict) else None
-        if model_name is None or not name_pattern.fullmatch(model_name):
-            continue
-
-        lead_time = timedelta(seconds=dspec['outputInfo']['leadTime'])
-        if model_name in models and models[model_name] != lead_time:
-            raise ValueError(f'Two dspecs for {model_name} have different lead times: {models[model_name]} and {lead_time}')
-        models[model_name] = lead_time
+        match = name_pattern.fullmatch(dspec_path.stem)
+        if match is not None:
+            models[dspec_path.stem] = timedelta(hours=int(match.group(1)))
 
     return dict(sorted(models.items(), key=lambda item: item[1]))
 
@@ -149,7 +145,7 @@ def create_results_dataframe(event_id: str, models_leadtime_dict: dict[str, time
     ''' 
         Creates a DataFrame with the expected columns as defined in RESULTS_COLUMNS and one row per model and per 
         hour from start to end, both ends included. Each row has eventId (event_id), fromDateTime (start), toDateTime (end), modelName,
-        timeGenerated (the hour), leadTime (the model's lead time) and verifiedTime (timeGenerated + leadTime)
+        timeGenerated (the hour), leadTime (the model's lead time, in hours) and verifiedTime (timeGenerated + the lead time)
         filled in. All the other columns are empty (NaN).
 
         :param event_id: str - the value for the eventId column. Must not be empty.
@@ -181,7 +177,7 @@ def create_results_dataframe(event_id: str, models_leadtime_dict: dict[str, time
                          'modelName': model_name,
                          'timeGenerated': time_generated,
                          'verifiedTime': time_generated + lead_time,
-                         'leadTime': lead_time})
+                         'leadTime': lead_time.total_seconds() / 3600})
 
     # create the initial DataFrame with the specified columns and rows; the values not set in columns for the given rows are left empty (NaN)
     return pd.DataFrame(rows, columns=RESULTS_COLUMNS)
@@ -278,6 +274,11 @@ def get_family_output_stats(family: str, start: datetime, end: datetime) -> pd.D
     results = update_results_with_stored_stats(results, stored_stats)
 
     # For each model in the family, get the output of the model and compute additional statistics
+
+    # round the statistics to 2 decimal places. The columns are converted to float first: a column created empty
+    # has the object type, which round() leaves unchanged
+    statistics_columns = STORED_PREDICTIONS_STATISTICS_COLUMNS + COMPUTED_PREDICTIONS_STATISTICS_COLUMNS
+    results[statistics_columns] = results[statistics_columns].astype(float).round(2)
 
     return results
 
