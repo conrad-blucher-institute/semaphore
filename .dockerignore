@@ -3,6 +3,9 @@ docs
 db
 data/dspec
 
+# Local-only folders (local_tools, local_docs, ...), never copied to the containers
+local_*
+
 # VSCode
 .vscode
 
