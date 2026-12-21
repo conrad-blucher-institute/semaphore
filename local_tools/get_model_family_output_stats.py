@@ -41,10 +41,12 @@ import re
 from datetime import datetime, timedelta
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 from dotenv import load_dotenv
 
 from semaphore.ModelExecution.statistics import Statistics
+from semaphore.SeriesStorage.ISeriesStorage import ISeriesStorage, series_storage_factory
 
 DSPEC_FOLDER = Path('data/dspec')
 
@@ -72,8 +74,8 @@ OBSERVATION_COLUMNS = [
 ]
 
 COMPUTED_PREDICTIONS_STATISTICS_COLUMNS = [
-    'water_lower_1pct_mean_c',
-    'water_upper_1pct_mean_c'
+    'water_lower_1pct_mean',
+    'water_upper_1pct_mean'
 ]
 
 # All the columns of the results DataFrame, in order
@@ -183,6 +185,35 @@ def create_results_dataframe(event_id: str, models_leadtime_dict: dict[str, time
     return pd.DataFrame(rows, columns=RESULTS_COLUMNS)
 
 
+def validate_stats_update_arguments(results: pd.DataFrame, stats_entries: list[dict], stats_columns: list[str], stats_label: str) -> None:
+    '''
+        Checks that results and stats_entries have what is needed to copy each entry's statistics into the results row
+        with the same modelName and timeGenerated. Raises a ValueError, naming what is missing or wrong, when:
+        - results does not have the columns modelName, timeGenerated and stats_columns
+        - the timeGenerated column of results is not a datetime column in UTC with a time zone
+        - an entry of stats_entries does not have the keys modelName, timeGenerated and stats_columns
+
+        :param results: DataFrame - the results to check
+        :param stats_entries: list[dict] - the entries to check
+        :param stats_columns: list[str] - the statistics columns that results and every entry must have
+        :param stats_label: str - what the entries hold (e.g. 'stored statistics'), used in the error messages
+    '''
+    required_columns = ['modelName', 'timeGenerated'] + stats_columns
+    missing_columns = [column for column in required_columns if column not in results.columns]
+    if missing_columns:
+        raise ValueError(f'results is missing the columns {missing_columns}')
+
+    time_generated_type = results['timeGenerated'].dtype
+    if not isinstance(time_generated_type, pd.DatetimeTZDtype) or str(time_generated_type.tz) != 'UTC':
+        raise ValueError(f'the timeGenerated column of results must be a datetime column in UTC with a time zone, not {time_generated_type}')
+
+    required_keys = ['modelName', 'timeGenerated'] + stats_columns
+    for entry in stats_entries:
+        missing_keys = [key for key in required_keys if key not in entry]
+        if missing_keys:
+            raise ValueError(f'a {stats_label} entry is missing the keys {missing_keys}: {entry}')
+
+
 def update_results_with_stored_stats(results: pd.DataFrame, stored_stats: list[dict]) -> pd.DataFrame:
     ''' 
         Returns a copy of the results DF with the stored statistics added. The passed in DF itself is not changed.
@@ -197,18 +228,7 @@ def update_results_with_stored_stats(results: pd.DataFrame, stored_stats: list[d
             have the keys modelName, timeGenerated (in UTC, with or without a time zone) and STORED_STATS.
         :returns DataFrame - the copy of results with the stored statistics added
     '''
-    required_columns = ['modelName', 'timeGenerated'] + STORED_PREDICTIONS_STATISTICS_COLUMNS
-    missing_columns = [column for column in required_columns if column not in results.columns]
-    if missing_columns:
-        raise ValueError(f'results is missing the columns {missing_columns}')
-    time_generated_type = results['timeGenerated'].dtype
-    if not isinstance(time_generated_type, pd.DatetimeTZDtype) or str(time_generated_type.tz) != 'UTC':
-        raise ValueError(f'the timeGenerated column of results must be a datetime column in UTC with a time zone, not {time_generated_type}')
-    required_keys = ['modelName', 'timeGenerated'] + STORED_STATS
-    for stat in stored_stats:
-        missing_keys = [key for key in required_keys if key not in stat]
-        if missing_keys:
-            raise ValueError(f'a stored statistics entry is missing the keys {missing_keys}: {stat}')
+    validate_stats_update_arguments(results, stored_stats, STORED_PREDICTIONS_STATISTICS_COLUMNS, 'stored statistics')
 
     results = results.copy()
     for stat in stored_stats:
@@ -224,6 +244,115 @@ def update_results_with_stored_stats(results: pd.DataFrame, stored_stats: list[d
             continue
 
         results.loc[row_match, STORED_STATS] = [stat[name] for name in STORED_STATS]
+
+    return results
+
+
+def compute_tail_means(values: np.ndarray) -> dict[str, float]:
+    '''
+        Computes the means of the lowest and the highest 1 percent of the values.
+
+        The values are flattened to one dimension, whatever their shape. Their 1st and 99th percentiles are computed
+        with Statistics.compute_statistics. lower_1pct_mean is the mean of every value <= the 1st percentile, and
+        upper_1pct_mean is the mean of every value >= the 99th percentile. Values equal to a percentile are all
+        included, so a tail can hold more values than 1 percent of them when there are ties at the percentile.
+
+        :param values: np.ndarray - the values, of any shape. Must not be None or empty, and must not contain NaN.
+        :returns dict[str, float] - {'lower_1pct_mean': ..., 'upper_1pct_mean': ...}
+    '''
+    if values is None:
+        raise ValueError('values is None')
+
+    # compute_statistics checks that the values are not empty and do not contain NaN
+    percentiles = Statistics().compute_statistics(values)
+    flattened = np.asarray(values, dtype=float).flatten()
+
+    return {'lower_1pct_mean': float(np.mean(flattened[flattened <= percentiles['p1']])),
+            'upper_1pct_mean': float(np.mean(flattened[flattened >= percentiles['p99']]))}
+
+
+def get_output_values(storage: ISeriesStorage, model_name: str, lead_time: timedelta, time_generated: pd.Timestamp) -> np.ndarray | None:
+    '''
+        Loads from storage the values of the output of model_name that was generated at time_generated with lead_time.
+
+        storage.select_output selects by verified time, using the lead time of the model's most recent run, so it is
+        called with time_generated + lead_time as both ends of its range. The outputs it returns with another time
+        generated or lead time are left out. When the most recent run has a different lead time, no output is found.
+
+        Returns the values of the first matching output that has values. When more than one output matches, prints a
+        warning. Returns None, with a warning, when no output matches or when no matching output has values (a failed
+        run). The outputs are in the order storage.select_output returns them.
+
+        :param storage: ISeriesStorage - the storage to load the output from, e.g. from series_storage_factory()
+        :param model_name: str - the model name. Must not be empty.
+        :param lead_time: timedelta - the lead time of the output
+        :param time_generated: pd.Timestamp - the time generated of the output. Must have the UTC time zone.
+        :returns np.ndarray | None - the values of the output, or None
+    '''
+    if not model_name:
+        raise ValueError('model_name is empty')
+    if not isinstance(lead_time, timedelta):
+        raise ValueError(f'lead_time {lead_time!r} is not a timedelta')
+    if time_generated.tzinfo is None or time_generated.utcoffset() != timedelta(0):
+        raise ValueError(f'time_generated {time_generated} is not in UTC with a time zone')
+
+    output_description = f'{model_name} run executed at {time_generated} with lead time {lead_time}'
+
+    verified_time = (time_generated + lead_time).to_pydatetime()
+    series = storage.select_output(model_name=model_name, from_time=verified_time, to_time=verified_time)
+    if series is None or series.dataFrame is None:
+        print(f'..... WARNING: there is no output for {output_description}')
+        return None
+
+    # keep only the output rows with the requested time generated and lead time
+    outputs = series.dataFrame
+    output_match = ((pd.to_datetime(outputs['timeGenerated'], utc=True) == time_generated)
+                    & (pd.to_timedelta(outputs['leadTime']) == lead_time))
+    matching_outputs = outputs[output_match]
+
+    if matching_outputs.empty:
+        print(f'..... WARNING: no output found for {output_description}')
+        return None
+    if len(matching_outputs) > 1:
+        print(f'..... WARNING: there are {len(matching_outputs)} outputs for {output_description}: using the first one with values')
+
+    # a failed run is stored as an output row without values
+    values_found = [values for values in matching_outputs['dataValue'] if values is not None]
+    if not values_found:
+        print(f'..... WARNING: no output for {output_description} has values (failed run)')
+        return None
+    return values_found[0]
+
+
+def update_results_with_computed_stats(results: pd.DataFrame, computed_stats: list[dict]) -> pd.DataFrame:
+    '''
+        Returns a copy of the results DF with the computed statistics added. The passed in DF itself is not changed.
+
+        Each entry of computed_stats is copied into the COMPUTED_PREDICTIONS_STATISTICS_COLUMNS of the row with the same
+        modelName and timeGenerated. An entry is skipped, with a warning, when there is no such row or when that row
+        already has computed statistics (from an earlier entry). No rows are added or removed.
+
+        :param results: DataFrame - must have the columns modelName, timeGenerated and COMPUTED_PREDICTIONS_STATISTICS_COLUMNS.
+            timeGenerated must be a datetime column in UTC with a time zone.
+        :param computed_stats: list[dict] - each entry must have the keys modelName, timeGenerated (in UTC, with or
+            without a time zone) and COMPUTED_PREDICTIONS_STATISTICS_COLUMNS.
+        :returns DataFrame - the copy of results with the computed statistics added
+    '''
+    validate_stats_update_arguments(results, computed_stats, COMPUTED_PREDICTIONS_STATISTICS_COLUMNS, 'computed statistics')
+
+    results = results.copy()
+    for stat in computed_stats:
+        time_generated = pd.to_datetime(stat['timeGenerated'], utc=True)
+        row_match = (results['modelName'] == stat['modelName']) & (results['timeGenerated'] == time_generated)
+
+        if not row_match.any():
+            print(f'..... WARNING: skipped the computed statistics for {stat["modelName"]} generated at {time_generated}: unexpected time generated found')
+            continue
+        if results.loc[row_match, COMPUTED_PREDICTIONS_STATISTICS_COLUMNS].notna().any(axis=None):
+            print(f'..... WARNING: skipped the computed statistics for {stat["modelName"]} generated at {time_generated}: its row already has computed statistics')
+            continue
+
+        results.loc[row_match, COMPUTED_PREDICTIONS_STATISTICS_COLUMNS] = [stat[name] for name in COMPUTED_PREDICTIONS_STATISTICS_COLUMNS]
 
     return results
 
@@ -245,15 +374,15 @@ def get_family_output_stats(family: str, start: datetime, end: datetime) -> pd.D
     if not models_leadtime_dict:
         raise SystemExit(f'Could not find any models in {DSPEC_FOLDER} with a model named {family}_<N>hr')
 
-    print(f'Found {len(models_leadtime_dict)} models in family {family}: {", ".join(models_leadtime_dict)}')
+    print(f'.. Found {len(models_leadtime_dict)} models in family {family}: {", ".join(models_leadtime_dict)}')
     model_names = list(models_leadtime_dict)
 
-    print(f'Gathering stats for family {family} for time range (UTC): {start} to {end}')
+    print(f'.. Gathering stats for family {family} for time range (UTC): {start} to {end}')
 
-    #assign an id to the event represented by the time range
+    #assign an id to the event for now just used the time range and family name
     event_id = f'{family}_{start.strftime("%Y%m%d%H%M")}_{end.strftime("%Y%m%d%H%M")}'
 
-    # start and end are naive UTC datetimes; the results DF holds its times in UTC with a time zone
+    # all dates are assumed to be in UTC
     start_utc = pd.to_datetime(start, utc=True)
     end_utc = pd.to_datetime(end, utc=True)
 
@@ -269,11 +398,32 @@ def get_family_output_stats(family: str, start: datetime, end: datetime) -> pd.D
     else:
         print(f'..... retrieved {len(stored_stats)} stored statistics entries')
 
-    # copy each stored stat into the row with the same model name and time generated; the others are skipped with a warning
+    # add the fetch stored statistics to the results DataFrame
     print('... parsing stored statistics ......')
     results = update_results_with_stored_stats(results, stored_stats)
 
-    # For each model in the family, get the output of the model and compute additional statistics
+    # compute the tail means from the output of each row. CRPS outputs are large (100,000 values each), so the outputs
+    # are loaded one at a time and each is dropped once its tail means are computed
+    print('... computing statistics from the outputs ......')
+    storage = series_storage_factory()
+    computed_stats = []
+    for model_name, time_generated in results[['modelName', 'timeGenerated']].itertuples(index=False):
+        values = get_output_values(storage, model_name, models_leadtime_dict[model_name], time_generated)
+        if values is None:
+            continue
+        try:
+            tail_means = compute_tail_means(values)
+        except ValueError as e:
+            print(f'..... WARNING: skipped the computed statistics for {model_name} generated at {time_generated}: {e}')
+            continue
+        computed_stats.append({'modelName': model_name,
+                               'timeGenerated': time_generated,
+                               'water_lower_1pct_mean': tail_means['lower_1pct_mean'],
+                               'water_upper_1pct_mean': tail_means['upper_1pct_mean']})
+    print(f'..... computed statistics for {len(computed_stats)} of {len(results)} rows')
+
+    # add the computed statistics to the results DataFrame
+    results = update_results_with_computed_stats(results, computed_stats)
 
     # round the statistics to 2 decimal places. The columns are converted to float first: a column created empty
     # has the object type, which round() leaves unchanged
@@ -288,7 +438,7 @@ def main():
     load_dotenv()
     results = get_family_output_stats(args.family, args.start_date, args.end_date)
     results.to_csv(args.output, index=False, date_format='%Y-%m-%d %H:%M')
-    print(f'Wrote {len(results)} rows to {args.output}')
+    print(f'--> Wrote {len(results)} rows to {args.output}')
 
 
 if __name__ == '__main__':
